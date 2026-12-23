@@ -124,11 +124,16 @@ jobs:
           # One release per upstream commit; --latest holds the stable download
           # URL. The delete lets a forced re-run replace that commit's release.
           gh release delete "build-${SHORT}" --cleanup-tag --yes 2>/dev/null || true
+          # --target cuts the tag on the upstream commit that was built. Without
+          # it GitHub tags this fork's default-branch HEAD, and the release's
+          # created_at is the tag commit's date; main only moves when a CI PR
+          # merges, so most releases share one created_at and the releases page
+          # (sorted by created_at) shows them out of order.
           gh release create "build-${SHORT}" BrightIntosh.zip \
+            --target "${SHA}" \
             --title "Build ${DATE} — upstream ${SHORT}" \
             --notes "${NOTES}" --latest
-          # Releases in this repo all share one created_at, so GitHub's own
-          # newest-first pick for `latest` is a coin flip. Pin it.
+          # Pin latest so the newest build owns the stable download URL.
           gh release edit "build-${SHORT}" --latest
 
       - name: Prune old releases (keep newest 10)
@@ -136,10 +141,9 @@ jobs:
           SHORT: ${{ needs.check.outputs.short }}
         run: |
           set -euo pipefail
-          # Order by publishedAt: created_at is identical across every release
-          # here, which made the old sort an arbitrary slice — it deleted the
-          # release created seconds earlier. Never drop the current tag or the
-          # one carrying the `latest` pointer.
+          # Order by publishedAt: created_at carries the tag commit's date, not
+          # the publish time, so it can't order releases. Never drop the current
+          # tag or the one carrying the `latest` pointer.
           gh release list -L 100 --json tagName,publishedAt,isLatest \
             --jq 'sort_by(.publishedAt // .createdAt) | reverse | .[10:]
                   | map(select(.isLatest | not)) | .[].tagName' \
