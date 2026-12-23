@@ -24,12 +24,15 @@ jobs:
       - name: Retry latest run when its build job never started
         run: |
           set -euo pipefail
+          # `gh run list --json` names this field `attempt` (REST: run_attempt).
+          # No `|| true`: a bad field name or API error must fail the step loudly
+          # instead of reading as "nothing to retry".
           CANDIDATE=$(gh run list --workflow build.yml --limit 1 \
-            --json databaseId,status,conclusion,runAttempt \
+            --json databaseId,status,conclusion,attempt \
             --jq '.[0] | select(.status=="completed")
                         | select(.conclusion=="failure" or .conclusion=="cancelled")
-                        | select(.runAttempt < 4)
-                        | "\(.databaseId) \(.runAttempt)"' || true)
+                        | select(.attempt < 4)
+                        | "\(.databaseId) \(.attempt)"')
           if [ -z "${CANDIDATE}" ]; then
             echo "No retryable build run."
             exit 0
@@ -38,8 +41,9 @@ jobs:
           ATTEMPT=${CANDIDATE#* }
 
           JOB=$(gh api "repos/${GH_REPO}/actions/runs/${RUN}/jobs" \
-            --jq '[.jobs[] | select(.name=="build")][0] | "\(.databaseId) \(.steps|length)"')
-          if [ -z "${JOB}" ] || [ "${JOB}" = "null null" ]; then
+            --jq '[.jobs[] | select(.name=="build")][0]
+                  | if . == null then "none" else "\(.databaseId) \(.steps|length)" end')
+          if [ "${JOB}" = "none" ]; then
             echo "Run ${RUN} has no build job."
             exit 0
           fi
