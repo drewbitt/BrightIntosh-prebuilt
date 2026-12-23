@@ -40,14 +40,21 @@ jobs:
           RUN=${CANDIDATE% *}
           ATTEMPT=${CANDIDATE#* }
 
+          # REST job objects expose `id` (the same number as databaseId);
+          # `databaseId` exists only in `gh run view --json jobs` and is null
+          # through `gh api`, which would pass `--job null` to rerun.
           JOB=$(gh api "repos/${GH_REPO}/actions/runs/${RUN}/jobs" \
             --jq '[.jobs[] | select(.name=="build")][0]
-                  | if . == null then "none" else "\(.databaseId) \(.steps|length)" end')
+                  | if . == null then "none" else "\(.id) \(.steps|length)" end')
           if [ "${JOB}" = "none" ]; then
             echo "Run ${RUN} has no build job."
             exit 0
           fi
           JOB_ID=${JOB% *}
+          if [ -z "${JOB_ID}" ] || [ "${JOB_ID}" = "null" ]; then
+            echo "Run ${RUN}: build job has no id." >&2
+            exit 1
+          fi
           STEPS=${JOB#* }
 
           if [ "${STEPS}" != "0" ]; then
