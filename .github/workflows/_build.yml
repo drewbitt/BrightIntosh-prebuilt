@@ -1,0 +1,117 @@
+name: Reusable build
+
+# Builds and publishes one upstream commit. Called twice by build.yml: once on
+# the arm64 image, once on the Intel image when the arm64 job never acquired a
+# runner. The caller resolves sha/short because a called workflow cannot read
+# its caller's job outputs.
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: 'GitHub-hosted macOS image label'
+        required: true
+        type: string
+      sha:
+        description: 'Upstream commit to build'
+        required: true
+        type: string
+      short:
+        description: 'Short SHA used in the release tag'
+        required: true
+        type: string
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SHA: ${{ inputs.sha }}
+      SHORT: ${{ inputs.short }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: niklasr22/BrightIntosh
+          ref: ${{ inputs.sha }}
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Build (non-Store scheme = unrestricted)
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project BrightIntosh.xcodeproj \
+            -scheme BrightIntosh \
+            -configuration Release \
+            -derivedDataPath build \
+            -destination 'generic/platform=macOS' \
+            CODE_SIGN_IDENTITY=- \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Ad-hoc sign and zip
+        run: |
+          set -euo pipefail
+          APP=$(find build/Build/Products -type d -name BrightIntosh.app | head -n1)
+          # The project pins ARCHS = arm64. Assert it so a future upstream change
+          # cannot silently ship an Intel-only or universal app from this runner.
+          ARCHS=$(lipo -archs "$APP/Contents/MacOS/BrightIntosh")
+          echo "built archs: ${ARCHS}"
+          case " ${ARCHS} " in
+            *" arm64 "*) ;;
+            *) echo "::error::no arm64 slice in built app (${ARCHS})"; exit 1 ;;
+          esac
+          # Sign nested bundles before the outer app.
+          find "$APP/Contents" \( -name '*.appex' -o -name '*.framework' \) -prune -print \
+            | while read -r b; do codesign --force --sign - "$b"; done
+          codesign --force --sign - "$APP"
+          ditto -c -k --keepParent "$APP" BrightIntosh.zip
+          ls -l BrightIntosh.zip
+
+      - name: Publish release
+        run: |
+          set -euo pipefail
+          DATE=$(date -u +%Y-%m-%d)
+          NOTES="Auto-built from [niklasr22/BrightIntosh@${SHORT}](https://github.com/niklasr22/BrightIntosh/commit/${SHA}). Non-Store scheme, ad-hoc signed.
+
+          **Install:** unzip, then \`xattr -cr /Applications/BrightIntosh.app\` to clear quarantine.
+
+          Always-newest link: <https://github.com/${GH_REPO}/releases/latest/download/BrightIntosh.zip>"
+          # One release per upstream commit; --latest holds the stable download
+          # URL. The delete lets a forced re-run replace that commit's release.
+          gh release delete "build-${SHORT}" --cleanup-tag --yes 2>/dev/null || true
+          # --target cuts the tag on the upstream commit that was built. Without
+          # it GitHub tags this fork's default-branch HEAD, and the release's
+          # created_at is the tag commit's date; main only moves when a CI PR
+          # merges, so most releases share one created_at and the releases page
+          # (sorted by created_at) shows them out of order.
+          gh release create "build-${SHORT}" BrightIntosh.zip \
+            --target "${SHA}" \
+            --title "Build ${DATE} — upstream ${SHORT}" \
+            --notes "${NOTES}" --latest
+          # Pin latest so the newest build owns the stable download URL.
+          gh release edit "build-${SHORT}" --latest
+
+      - name: Prune old releases (keep newest 10)
+        run: |
+          set -euo pipefail
+          # Order by publishedAt: created_at carries the tag commit's date, not
+          # the publish time, so it can't order releases. Never drop the current
+          # tag or the one carrying the `latest` pointer.
+          gh release list -L 100 --json tagName,publishedAt,isLatest \
+            --jq 'sort_by(.publishedAt // .createdAt) | reverse | .[10:]
+                  | map(select(.isLatest | not)) | .[].tagName' \
+            | grep -vx -e "build-${SHORT}" > "${RUNNER_TEMP}/prune.txt" || true
+          if [ ! -s "${RUNNER_TEMP}/prune.txt" ]; then
+            echo "Nothing to prune."
+            exit 0
+          fi
+          while read -r t; do
+            echo "Pruning ${t}"
+            gh release delete "$t" --cleanup-tag --yes
+          done < "${RUNNER_TEMP}/prune.txt"

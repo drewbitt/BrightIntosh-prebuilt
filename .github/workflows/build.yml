@@ -13,11 +13,19 @@ on:
         required: false
         default: false
         type: boolean
+      runner:
+        description: 'Primary build image (macos-26 = arm64 fleet, often queued out)'
+        required: false
+        default: macos-26-intel
+        type: choice
+        options:
+          - macos-26-intel
+          - macos-26
   schedule:
     - cron: '17 9 * * *'   # daily at 09:17 UTC
 
 permissions:
-  contents: read   # build job overrides to write for publishing
+  contents: read
 
 concurrency:
   group: build-${{ github.event.inputs.ref || 'main' }}
@@ -73,86 +81,31 @@ jobs:
   build:
     needs: check
     if: needs.check.outputs.build == 'true'
-    runs-on: macos-26
     permissions:
-      contents: write   # for `gh release create` / `delete`
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          repository: niklasr22/BrightIntosh
-          ref: ${{ needs.check.outputs.sha }}
+      contents: write   # for `gh release create` / `delete` in the called workflow
+    uses: ./.github/workflows/_build.yml
+    with:
+      runner: ${{ github.event.inputs.runner || 'macos-26-intel' }}
+      sha: ${{ needs.check.outputs.sha }}
+      short: ${{ needs.check.outputs.short }}
 
-      - uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: latest-stable
-
-      - name: Build (non-Store scheme = unrestricted)
-        run: |
-          xcodebuild \
-            -project BrightIntosh.xcodeproj \
-            -scheme BrightIntosh \
-            -configuration Release \
-            -derivedDataPath build \
-            -destination 'generic/platform=macOS' \
-            CODE_SIGN_IDENTITY=- \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            build
-
-      - name: Ad-hoc sign and zip
-        run: |
-          set -euo pipefail
-          APP=$(find build/Build/Products -type d -name BrightIntosh.app | head -n1)
-          # Sign nested bundles before the outer app.
-          find "$APP/Contents" \( -name '*.appex' -o -name '*.framework' \) -prune -print \
-            | while read -r b; do codesign --force --sign - "$b"; done
-          codesign --force --sign - "$APP"
-          ditto -c -k --keepParent "$APP" BrightIntosh.zip
-
-      - name: Publish release
-        env:
-          SHA: ${{ needs.check.outputs.sha }}
-          SHORT: ${{ needs.check.outputs.short }}
-        run: |
-          set -euo pipefail
-          DATE=$(date -u +%Y-%m-%d)
-          NOTES="Auto-built from [niklasr22/BrightIntosh@${SHORT}](https://github.com/niklasr22/BrightIntosh/commit/${SHA}). Non-Store scheme, ad-hoc signed.
-
-          **Install:** unzip, then \`xattr -cr /Applications/BrightIntosh.app\` to clear quarantine.
-
-          Always-newest link: <https://github.com/${GH_REPO}/releases/latest/download/BrightIntosh.zip>"
-          # One release per upstream commit; --latest holds the stable download
-          # URL. The delete lets a forced re-run replace that commit's release.
-          gh release delete "build-${SHORT}" --cleanup-tag --yes 2>/dev/null || true
-          # --target cuts the tag on the upstream commit that was built. Without
-          # it GitHub tags this fork's default-branch HEAD, and the release's
-          # created_at is the tag commit's date; main only moves when a CI PR
-          # merges, so most releases share one created_at and the releases page
-          # (sorted by created_at) shows them out of order.
-          gh release create "build-${SHORT}" BrightIntosh.zip \
-            --target "${SHA}" \
-            --title "Build ${DATE} — upstream ${SHORT}" \
-            --notes "${NOTES}" --latest
-          # Pin latest so the newest build owns the stable download URL.
-          gh release edit "build-${SHORT}" --latest
-
-      - name: Prune old releases (keep newest 10)
-        env:
-          SHORT: ${{ needs.check.outputs.short }}
-        run: |
-          set -euo pipefail
-          # Order by publishedAt: created_at carries the tag commit's date, not
-          # the publish time, so it can't order releases. Never drop the current
-          # tag or the one carrying the `latest` pointer.
-          gh release list -L 100 --json tagName,publishedAt,isLatest \
-            --jq 'sort_by(.publishedAt // .createdAt) | reverse | .[10:]
-                  | map(select(.isLatest | not)) | .[].tagName' \
-            | grep -vx -e "build-${SHORT}" > "${RUNNER_TEMP}/prune.txt" || true
-          if [ ! -s "${RUNNER_TEMP}/prune.txt" ]; then
-            echo "Nothing to prune."
-            exit 0
-          fi
-          while read -r t; do
-            echo "Pruning ${t}"
-            gh release delete "$t" --cleanup-tag --yes
-          done < "${RUNNER_TEMP}/prune.txt"
+  # macOS hosted runners intermittently never acquire: the job sits ~15 minutes
+  # with zero steps and is cancelled, failing the run. Both images carry the same
+  # macOS 26 / Xcode 26 toolchain, and the Intel image cross-compiles the same
+  # arm64 app (the project pins ARCHS = arm64), so each is a valid build host.
+  # Intel is the default because the arm64 fleet is the one that queues out.
+  #
+  # `always()` is required: without a status function in `if`, GitHub skips a
+  # dependent job whenever its dependency was cancelled, without evaluating the
+  # condition at all. `!cancelled()` keeps a concurrency-cancelled run from
+  # launching the fallback afterwards.
+  build-fallback:
+    needs: [check, build]
+    if: always() && !cancelled() && needs.check.outputs.build == 'true' && needs.build.result != 'success'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/_build.yml
+    with:
+      runner: macos-26
+      sha: ${{ needs.check.outputs.sha }}
+      short: ${{ needs.check.outputs.short }}

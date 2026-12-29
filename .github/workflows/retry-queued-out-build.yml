@@ -1,8 +1,10 @@
 name: Retry queued-out builds
 
-# macOS arm64 hosted runners intermittently fail to be acquired: the build job
-# sits ~15 min with zero steps and is cancelled, which fails the run. Retry only
-# that case — a build that actually executed its steps is a real failure.
+# macOS hosted runners intermittently never acquire a job: it sits ~15 min with
+# zero steps and the run fails as cancelled. build.yml already retries on the
+# Intel image inside the same run; this is the second net for when both pools are
+# jammed. Retry only a cancellation with zero executed steps — a build that ran a
+# step is a real failure and must stay red.
 
 on:
   schedule:
@@ -21,7 +23,7 @@ jobs:
   retry:
     runs-on: ubuntu-latest
     steps:
-      - name: Retry latest run when its build job never started
+      - name: Retry latest run when no build job ever started
         run: |
           set -euo pipefail
           # `gh run list --json` names this field `attempt` (REST: run_attempt).
@@ -31,7 +33,6 @@ jobs:
             --json databaseId,status,conclusion,attempt \
             --jq '.[0] | select(.status=="completed")
                         | select(.conclusion=="failure" or .conclusion=="cancelled")
-                        | select(.attempt < 4)
                         | "\(.databaseId) \(.attempt)"')
           if [ -z "${CANDIDATE}" ]; then
             echo "No retryable build run."
@@ -40,27 +41,39 @@ jobs:
           RUN=${CANDIDATE% *}
           ATTEMPT=${CANDIDATE#* }
 
-          # REST job objects expose `id` (the same number as databaseId);
-          # `databaseId` exists only in `gh run view --json jobs` and is null
-          # through `gh api`, which would pass `--job null` to rerun.
-          JOB=$(gh api "repos/${GH_REPO}/actions/runs/${RUN}/jobs" \
-            --jq '[.jobs[] | select(.name=="build")][0]
-                  | if . == null then "none" else "\(.id) \(.steps|length)" end')
-          if [ "${JOB}" = "none" ]; then
+          # One "name|status|conclusion|stepcount" line per job. build.yml names
+          # its build jobs `build` and `build-fallback`; match on the substring
+          # because reusable-workflow calls render as "caller / called".
+          JOBS=$(gh api "repos/${GH_REPO}/actions/runs/${RUN}/jobs" \
+            --jq '.jobs[] | "\(.name)|\(.status)|\(.conclusion)|\(.steps|length)"')
+          BUILD_JOBS=$(printf '%s\n' "${JOBS}" | grep -i 'build' || true)
+          if [ -z "${BUILD_JOBS}" ]; then
             echo "Run ${RUN} has no build job."
             exit 0
           fi
-          JOB_ID=${JOB% *}
-          if [ -z "${JOB_ID}" ] || [ "${JOB_ID}" = "null" ]; then
-            echo "Run ${RUN}: build job has no id." >&2
-            exit 1
-          fi
-          STEPS=${JOB#* }
-
-          if [ "${STEPS}" != "0" ]; then
-            echo "Build job ran ${STEPS} step(s) — real failure, not retrying."
+          # Any executed step means a real build failure. A skipped build also has
+          # zero steps, so require a cancellation: that is the queue-out shape.
+          if awk -F'|' '$4+0 > 0 { ran=1 } END { exit(ran ? 1 : 0) }' <<< "${BUILD_JOBS}"; then
+            if ! grep -q '|cancelled|0$' <<< "${BUILD_JOBS}"; then
+              echo "Run ${RUN}: no build job was cancelled before starting — not a queue-out."
+              printf '%s\n' "${BUILD_JOBS}"
+              exit 0
+            fi
+          else
+            echo "A build job executed steps — real failure, not retrying:"
+            printf '%s\n' "${BUILD_JOBS}"
             exit 0
           fi
 
-          echo "Build job never acquired a runner; retrying run ${RUN} (attempt ${ATTEMPT})"
-          gh run rerun "${RUN}" --job "${JOB_ID}"
+          # GitHub caps reruns at 50; stop well before that so a multi-day runner
+          # outage does not re-queue forever. Each daily scheduled run opens a
+          # fresh budget anyway.
+          if [ "${ATTEMPT}" -ge 12 ]; then
+            echo "Run ${RUN} already rerun ${ATTEMPT} times; leaving it to the scheduled run."
+            exit 0
+          fi
+
+          echo "Build job cancelled without running a step (queue-out); rerunning run ${RUN} (attempt ${ATTEMPT})."
+          # Full rerun, not --job: the Intel fallback is a sibling job and only
+          # evaluates when the run as a whole is retried.
+          gh run rerun "${RUN}"
